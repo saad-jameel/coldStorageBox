@@ -1,0 +1,1143 @@
+// this code was written by Engr.Abdullah abid , Engr.aabid721@gmail.com; +92 300 4174 288
+#include <Wire.h>         
+#include <WiFi.h>                 // libarayr used for the wifi cumunication
+#include <WiFiClientSecure.h>     //Library used for The google sheet Upload
+#include <DHT.h>                  // library used for the the Humidity and tempreature sensors
+#include <Adafruit_Sensor.h>      // library for multiple sensors
+#include <BH1750.h>               // library used for the light sensor 
+#include <RTClib.h>               // library used for he Real Time clock module 
+#include "FS.h"                   // library used for the SD card module 
+#include "SD.h"                   // library used for the SD card module 
+#include <SPI.h>                  // library used for the SD card module
+#include <Adafruit_INA219.h>      // library used for the current sensors
+#include <ezButton.h>             // library used for the buttons ( encoder button and push button)
+#include <Preferences.h>          // For Permanent Memory of the esp32 
+#include <LiquidCrystal_I2C.h>    // library used for the LCD
+#include <HTTPClient.h>           // library used with the cloud thingspeak to read and write the desired temp/humidity of the mobile app
+#include <ArduinoJson.h>          // library used to pares out the desired integers from the thingspeak cloud.
+
+// Wifi Connection
+const char *ssid = "abdullah";           // SSID (name) of your WiFi network
+const char *password = "1122334455";     // Password for your WiFi network
+const char *host = "script.google.com";  // Hostname or address of the server you're connecting to ( google in this case )
+const int httpsPort = 443;               // Port number for HTTPS connections, which is typically 443
+
+// Google Cloud Address
+WiFiClientSecure client;                 // Create an instance of the WiFiClientSecure class to enable HTTPS (SSL/TLS) connections
+String GAS_ID = "AKfycbyoyLhaer2iOFpYTuy9nTCOqTpDxKHRuFS5DBlC6wPpmJSD-EJNDv3q21MpMqMW790r";     // Google Apps Script (GAS) deployment ID for accessing your script
+
+// Thingspeak varibles:
+const char *writeApiKey = "3GFH18KFVX9EPQ2Y";   // Write API Key for sending data to a ThingSpeak channel
+const char *readApiKey = "CKCK71RRDQ6CS1GH";    // Read API Key for retrieving data from a ThingSpeak channel
+const char *server = "api.thingspeak.com";      // Address of the ThingSpeak API server
+
+// Define the I2C addresses
+#define DS3231_ADDRESS 0x68                     // I2C address of the DS3231 Real Time Clock module
+#define EEPROM_ADDRESS 0x57                     // I2C address of an EEPROM module, used for non-volatile memory storage
+#define BH1750_ADDRESS 0x23                     // I2C address of the BH1750 light sensor module
+Adafruit_INA219 Solar_Curr(0x44);    // these are the adresses of the INA-219 modules, used here for the current sension across a shunt , this address is achived when A1 is jumpered.
+Adafruit_INA219 Battery_Curr(0x41);  // these are the adresses of the INA-219 modules, used here for the current sension across a shunt , this address is achived when A0 is jumpered 
+Adafruit_INA219 Fridge_Curr(0x40);   // not A0 nor A1 is jumpered
+
+#define ON_Board_LED 2    // Pin number for the onboard LED, typically used for indicating the device's status
+#define SD_CS 5           // Chip Select (CS) pin for the SD card module, used in SPI communication
+#define RELAY_PIN_1 25    // Control pin for Relay 1, assigned to control a solar panel system
+#define RELAY_PIN_2 26    // Control pin for Relay 2, assigned to control a refrigerator
+#define RELAY_PIN_3 27    // Control pin for Relay 3, assigned to control a humidifier
+
+// encoder definitions these pins are used for the encoder, which is the Knob we press and rotate to control the tempreature and humidity manually 
+bool encoder_Update = false;   // Flag to track when the encoder has been updated (if the control values been changed manually this will be true)
+#define CLK_PIN 17              // Clock pin for the rotary encoder, used to detect rotation
+#define DT_PIN 16              // Data pin for the rotary encoder, used with CLK_PIN to determine rotation direction
+#define SW_PIN 0               // Switch pin for the rotary encoder, detects when the knob is pressed
+
+#define scroll_button 14       // this is an indipendant push button used to scroll the values to view on the LCD 
+
+int solar_trigger = 29;       // this is a trigger value we used to turn off the solar input if the Voltage of the battery becommes 29 (overcharge protection)
+
+// Resistor values for voltage dividers
+#define R1_S 56000.0
+#define R2_S 1000.0
+#define R1_B 10000.0
+#define R2_B 1000.0
+#define R1_F 10000.0
+#define R2_F 1000.0
+const float vRef = 3.3;   // the voltage refrence of the Esp32 
+// Define Sensors
+DHT dht1(32, DHT22);      // here we define pins for the Tepmreatre and humidity sensor DHT22
+DHT dht2(33, DHT22);      // here we define pins for the Tepmreatre and humidity sensor DHT22
+RTC_DS3231 rtc;  // Create an RTC ( Real time clock) object
+BH1750 lightMeter(BH1750_ADDRESS);  // creat the object of the Light sensro BH1750
+
+//Function to read current using a shunt(1.5m OHM) and INA219
+float readCurrent(Adafruit_INA219 &sensor) {
+  float shuntVoltage_mV = sensor.getShuntVoltage_mV();  // Get shunt voltage in millivolts
+  float current_mA = shuntVoltage_mV / 1.5;             // Calculate current based on your specific requirement
+  return current_mA;                                    // Return current in mA
+}
+
+// Function to read voltage using a voltage divider
+float readVoltage(int analogPin, float R1, float R2) {
+  int sensorValue = analogRead(analogPin);                   // Read the analog value
+  float measuredVoltage = (sensorValue * vRef) / 4095.0;     // Convert to voltage
+  float actualVoltage = measuredVoltage * ((R1 + R2) / R2);  // Calculate actual voltage using voltage divider formula
+  return actualVoltage;
+}
+
+volatile int select_button = 0; // we define an integer to track if the incoder bulit in butten been pressed
+
+int set_humi_val = 0;         // integers where we save the value of the desired humidity 
+int set_temp_val = 0;         // integers where we save the value of the desired tempreature
+
+int CLK_state;                // integer to track the rotatio of the encoder 
+int prev_CLK_state;           // intger to save the previos position of rotation 
+
+int scroll_val = 0;           // intger to track the count of how many times the LCD scroll button been pressed
+
+ezButton button(SW_PIN);      // we will used the ezbutton library to deal with pressing the encoder and the scroll 
+ezButton scroll(scroll_button);
+Preferences preferences;      // a library used to memorize the desired temp and humidity in the non volitile memory of the Esp32
+LiquidCrystal_I2C lcd(0x27, 20, 4); // initilze the LCD we have the lcd of size 4x20 in adress 0x27
+
+
+// Function to adjust setpoints for humidity and temperature based on rotary encoder input
+void setting_setpoints() {
+  bool valueChanged = false;  // Flag to track if any setpoint value has changed
+  // Check if humidity adjustment is selected
+  if (select_button == 1) {  // Humidity adjustment
+    // Detect a rotation of the encoder
+    if (CLK_state != prev_CLK_state && CLK_state == HIGH) {
+      // Determine the direction of rotation
+      if (digitalRead(DT_PIN) == HIGH) {
+        // Increase humidity setpoint if within upper limit
+        if (set_humi_val < 100) {  // Check upper limit
+          set_humi_val++;          // Increase value
+          valueChanged = true;
+          encoder_Update = true;   // Flag that the encoder was updated
+        }
+      } else {
+        // Decrease humidity setpoint if above lower limit
+        if (set_humi_val > 0) {  // Check lower limit
+          set_humi_val--;        // Decrease Value
+          valueChanged = true;
+          encoder_Update = true; // Flag that the encoder was updated
+        }
+      }
+      if (valueChanged) {
+        // Update the display and serial output if the humidity value changed
+        lcd.setCursor(0, 0);
+        lcd.print("Humid");
+        lcd.setCursor(6, 0);
+        lcd.print("    ");  // Clear previous value
+        lcd.setCursor(6, 0);
+        lcd.print(set_humi_val);
+        Serial.print("HUMID: ");
+        Serial.println(set_humi_val);
+      }
+    }
+  } else if (select_button == 2) {  // Check if temperature adjustment is selected
+    if (CLK_state != prev_CLK_state && CLK_state == HIGH) {
+      if (digitalRead(DT_PIN) == HIGH) { // Increase temperature setpoint if within upper limit
+        if (set_temp_val < 30) {  // Check upper limit
+          set_temp_val++;
+          valueChanged = true;
+          encoder_Update = true;
+        }
+      } else {  // Decrease temperature setpoint if above lower limit
+        if (set_temp_val > -30) {  // Check lower limit
+          set_temp_val--;
+          valueChanged = true;
+          encoder_Update = true;
+        }
+      }
+      if (valueChanged) {// Update the display and serial output if the temperature value changed
+        lcd.setCursor(11, 0);
+        lcd.print("Temp");
+        lcd.setCursor(16, 0);
+        lcd.print("   ");  // Clear previous value
+        lcd.setCursor(16, 0);
+        lcd.print(set_temp_val);
+
+        Serial.print("TEMP: ");
+        Serial.println(set_temp_val);
+      }
+    }
+  }
+  if (valueChanged) {  // Save the new setpoint values to persistent storage if changed
+    if (select_button == 1) {
+      preferences.putInt("humidity", set_humi_val);  // Save new humidity value
+      Serial.println("Humid Save");
+      preferences.putBool("encoder_update", encoder_Update);  // Save encoder update flag
+    } else if (select_button == 2) {
+      preferences.putInt("temperature", set_temp_val);   // Save new temperature value
+      Serial.println("TEMP Saved");
+      preferences.putBool("encoder_update", encoder_Update);  // Save encoder update flag
+    }
+  }
+}
+
+// Function to display sensor readings and calculated values on an LCD screen
+//This function, disply_lcd, is designed to display various sensor readings and
+//  calculated values on an LCD screen. It takes a number of inputs representing 
+// sensor data such as temperatures, humidity levels, voltages, currents, and light intensity. 
+// Based on the value of scroll_val, it cycles through different sets of data to be displayed.
+void disply_lcd(float insInner_T, float insInner_H, float insOuter_T, float insOuter_H, float insSolar_V, float insBattery_V, float insFridge_V, float insSolar_I, float insBattery_I, float insFridge_I, float insLightIntensity) {
+  // Calculate power values for solar, battery, and fridge based on voltage and current readings
+  float sP = insSolar_V * insSolar_I;
+  float bP = insBattery_V * insBattery_I;
+  float fP = insFridge_V * insFridge_I;
+  // Clear previously displayed values to avoid ghosting or overlapping text
+  lcd.setCursor(4, 2);
+  lcd.print("      ");
+  lcd.setCursor(14, 2);
+  lcd.print("      ");
+  lcd.setCursor(4, 3);
+  lcd.print("      ");
+  lcd.setCursor(14, 3);
+  lcd.print("      ");
+
+  // Display sensor values based on the current scroll position
+  if (scroll_val == 0) {
+    // Display indoor and outdoor temperature and humidity
+    lcd.setCursor(0, 2);
+    lcd.print("i.T ");
+    lcd.print(insInner_T);
+    lcd.setCursor(10, 2);
+    lcd.print("o.T ");
+    lcd.print(insOuter_T);
+    lcd.setCursor(0, 3);
+    lcd.print("i.H ");
+    lcd.print(insInner_H);
+    lcd.setCursor(10, 3);
+    lcd.print("o.H ");
+    lcd.print(insOuter_H);
+  } else if (scroll_val == 1) {
+    // Display voltages and light intensity
+    lcd.setCursor(0, 2);
+    lcd.print("s.V ");
+    lcd.print(insSolar_V);
+    lcd.setCursor(10, 2);
+    lcd.print("b.V ");
+    lcd.print(insBattery_V);
+    lcd.setCursor(0, 3);
+    lcd.print("f.V ");
+    lcd.print(insFridge_V);
+    lcd.setCursor(10, 3);
+    lcd.print("L.i ");
+    lcd.print(insLightIntensity);
+  } else if (scroll_val == 2) {
+    // Display currents and light intensity
+    // lcd.setCursor(0, 2);
+    // lcd.print("                    ");
+    // lcd.setCursor(0, 3);
+    // lcd.print("                    ");
+    lcd.setCursor(0, 2);
+    lcd.print("s.I ");
+    lcd.print(insSolar_I);
+    lcd.setCursor(10, 2);
+    lcd.print("b.I ");
+    lcd.print(insBattery_I);
+    lcd.setCursor(0, 3);
+    lcd.print("f.I ");
+    lcd.print(insFridge_I);
+    lcd.setCursor(10, 3);
+    lcd.print("L.i ");
+    lcd.print(insLightIntensity);
+  } else if (scroll_val == 3) {
+    // Display calculated power values and light intensity
+    lcd.setCursor(0, 2);
+    lcd.print("s.P ");
+    lcd.print(sP);
+    lcd.setCursor(10, 2);
+    lcd.print("b.P ");
+    lcd.print(bP);
+    lcd.setCursor(0, 3);
+    lcd.print("f.P ");
+    lcd.print(fP);
+    lcd.setCursor(10, 3);
+    lcd.print("L.i ");
+    lcd.print(insLightIntensity);
+  }
+  delay(200);
+}
+
+
+// This function, scrolling, manages the display of various sensor readings and information on an LCD, including time, WiFi connection status, and other data provided as parameters.
+// It also handles the user's interaction with a scrolling button to cycle through different data screens
+void scrolling(float insInner_T, float insInner_H, float insOuter_T, float insOuter_H, float insSolar_V, float insBattery_V, float insFridge_V, float insSolar_I, float insBattery_I, float insFridge_I, float insLightIntensity) {
+
+  // Obtain the current time as a string
+  String c_time = time();
+  // Variable to store WiFi connection status
+  String connection;
+  // Check if WiFi is connected and update the connection status accordingly
+  if (WiFi.status() != WL_CONNECTED) {
+    connection = "WiFi -> NC"; // NC: Not Connected
+  } else {
+    connection = "WiFi ->  C";  // C: Connected
+  }
+  // Display the current time on the LCD
+  lcd.setCursor(0, 1);
+  lcd.print(c_time);
+  // Display the WiFi connection status on the LCD
+  lcd.setCursor(10, 1);
+  lcd.print(connection);
+  // Handle button presses to cycle through the scroll values (0 to 3) for displaying different screens
+  if (scroll.isPressed() && scroll_val == 0) {
+    scroll_val = 1;
+  } else if (scroll.isPressed() && scroll_val == 1) {
+    scroll_val = 2;
+  } else if (scroll.isPressed() && scroll_val == 2) {
+    scroll_val = 3;
+  } else if (scroll.isPressed() && scroll_val == 3) {
+    scroll_val = 0;
+  }
+  // Call the display function to update the LCD with the relevant data based on the current scroll value
+  disply_lcd(insInner_T, insInner_H, insOuter_T, insOuter_H, insSolar_V, insBattery_V, insFridge_V, insSolar_I, insBattery_I, insFridge_I, insLightIntensity);
+  // Serial.print(scroll_val);
+}
+
+// The selection function manages the selection state for adjusting settings, such as temperature and humidity,
+//  through a user interface with a single button. It toggles the selection between different modes and provides visual feedback on an LCD screen.
+void selection() {
+  // Serial.println("FUCNTION EXECUTED_");
+
+  // Check if the button is pressed when no selection is active
+  if (button.isPressed() && select_button == 0) {
+    select_button = 1;  // Set selection to mode 1 (e.g., adjust humidity)
+    lcd.setCursor(5, 0); // Move cursor to indicate selection mode 1 is active
+    lcd.print("*");  // Mark selection mode 1 with an asterisk
+    lcd.setCursor(15, 0);  // Clear any mark at selection mode 2's position
+    lcd.print(" ");
+  } else if (button.isPressed() && select_button == 1) {
+    select_button = 2;  // Set selection to mode 2 (e.g., adjust temperature)
+    lcd.setCursor(5, 0);  // Clear mark from mode 1's position
+    lcd.print(" ");       // Move cursor to indicate selection mode 2 is active
+    lcd.setCursor(15, 0);  // Mark selection mode 2 with an asterisk
+    lcd.print("*");
+  } else if (button.isPressed() && select_button == 2) {
+    select_button = 0;  // Reset selection (no adjustment mode selected)
+    lcd.setCursor(5, 0);  // Clear mark from mode 1's position
+    lcd.print(" ");       // Clear mark from mode 2's position
+    lcd.setCursor(15, 0);
+    lcd.print(" ");
+  }
+  // Call the function to adjust setpoints based on the current selection
+  setting_setpoints();
+}
+
+
+// This setup function is a comprehensive initialization routine for an IoT or embedded system project, likely involving an ESP32 or similar microcontroller. 
+// It covers a wide range of device initializations, including serial communication, relay controls, sensors, Wi-Fi connection, SD card operations, a real-time clock (RTC), 
+// and an LCD display, along with setting up debouncing for buttons and storing initial settings in persistent memory.
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  pinMode(RELAY_PIN_1, OUTPUT);
+  pinMode(RELAY_PIN_2, OUTPUT);
+  pinMode(RELAY_PIN_3, OUTPUT);
+
+  // Ensure relays ( solar and fridge are on ( High)).
+  // the humidifire relay will be off wehn it recives a high singal.
+  digitalWrite(RELAY_PIN_1, HIGH); // solar SSR realy
+  digitalWrite(RELAY_PIN_2, HIGH); // Fridge SSR raly
+  digitalWrite(RELAY_PIN_3, HIGH); // humidifire normal relay
+  // this is ann initilaization of the Door sensor , we will use this sensor in a function to calculate the time when fridge is open
+  pinMode(13, INPUT_PULLUP);
+  // pinMode(scroll_buttton, INPUT_PULLUP);
+  delay(200);
+
+  Wire.begin(21, 22);  // Init I2C Pins
+  // Init Sensors
+  dht1.begin();
+  dht2.begin();
+  // initillaixe current sensors
+  if (!Solar_Curr.begin()) {
+    Serial.println("Failed to find Solar Current Sensor");
+  }
+  if (!Battery_Curr.begin()) {
+    Serial.println("Failed to find Battery Current Sensor");
+  }
+  if (!Fridge_Curr.begin()) {
+    Serial.println("Failed to find Fridge Current Sensor");
+  }
+
+  // Init Light Sensorbutton
+  if (!lightMeter.begin(BH1750::CONTINUOUS_HIGH_RES_MODE)) {
+    Serial.println(F("Failed to initialize light sensor!"));
+  } else {
+    Serial.println(F("Light sensor initialized."));
+  }
+  // Init RTC
+  if (!rtc.begin()) {
+    Serial.println("Couldn't find DS3231 RTC");
+  }
+  // Start WiFi
+  WiFi.begin(ssid, password);
+  if (!SD.begin(SD_CS)) {
+    Serial.println("Card Mount Failed");
+    // return;
+  }
+
+  //Create a File for data Storage in the SD card , here just a backup incase we don't have wifi
+  File file = SD.open("/data.csv");
+  if (!file) {
+    Serial.println("File doesn't exist, creating file...");
+    writeFile(SD, "/data.csv", "Date,	Time,	In_temp,	In_Humi,	Out_temp,	Out_Humi,	solar_voltage,	solar_current,	battery_voltage,	Battery_Percentage,	battery_current,	fridge_voltage,	fridge_current,	solar_power,	battery_power,	fridge_power,	Battery_IO_Status,	Light_Intensity,	door_open_duration\r\n");
+  } else {
+    Serial.println("File already exists");
+  }
+  file.close();
+
+  // initilize the encoder pins 
+  pinMode(CLK_PIN, INPUT);
+  pinMode(DT_PIN, INPUT);
+  button.setDebounceTime(100);
+  scroll.setDebounceTime(0);
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+
+  prev_CLK_state = digitalRead(CLK_PIN);
+  // attachInterrupt(digitalPinToInterrupt(SW_PIN), selection, RISING);
+
+  // for Storing the values in the permamnent memory
+  preferences.begin("my-app", false);                                      // Use "my-app" as a namespace for your application
+  set_humi_val = preferences.getInt("humidity", set_humi_val);             // Default to 0 if not set
+  set_temp_val = preferences.getInt("temperature", set_temp_val);          // Default to 0 if not set
+  encoder_Update = preferences.getBool("encoder_update", encoder_Update);  // Default is false if not set
+
+  // Displying it here, becuase in loop we can not display since encoders :-(
+  lcd.setCursor(0, 0);
+  lcd.print("Humid ");
+  lcd.setCursor(7, 0);
+  lcd.print("   ");
+  lcd.setCursor(7, 0);
+  lcd.print(set_humi_val);
+  lcd.setCursor(11, 0);
+  lcd.print("Temp ");
+  lcd.setCursor(16, 0);
+  lcd.print("    ");
+  lcd.setCursor(16, 0);
+  lcd.print(set_temp_val);
+}
+
+
+
+// This updateDoorState function is designed to monitor and track the status of a door using a digital input pin (in this case, pin 13), 
+// calculating the total time the door remains open. The function employs a non-blocking approach to update the door's state and accumulate the open duration, 
+// making it suitable for inclusion in a loop where it can be called repeatedly without halting the program's execution for timing purposes.
+
+// Global variables to keep track of the door state and timing
+bool doorIsOpen = false;// Current state of the door (false = closed, true = open)
+unsigned long doorLastStateChangedTime = 0; // Last time the door state changed
+unsigned long doorOpenDuration = 0;  // Accumulated time the door has been open, in milliseconds
+
+void updateDoorState() {
+  bool currentDoorState = digitalRead(13);  // HIGH means door open, LOW means closed
+  unsigned long currentTime = millis();
+
+  if (currentDoorState != doorIsOpen) {  // Door state has changed
+    if (currentDoorState) {
+      // Door just opened
+      doorLastStateChangedTime = currentTime;
+    } else {
+      // Door just closed, calculate final open duration
+      doorOpenDuration += currentTime - doorLastStateChangedTime;
+    }
+    doorIsOpen = currentDoorState;
+  } else if (doorIsOpen) {
+    // Door remains open, update duration continuously
+    // This continuously updates the duration as long as the door is open
+    doorOpenDuration += currentTime - doorLastStateChangedTime;
+    doorLastStateChangedTime = currentTime;
+  }
+}
+
+
+// The instantReadings function is designed for an IoT environment monitoring and control system, 
+// which performs periodic readings of various sensors (temperature, humidity, voltage, current, light level) and uses these readings to control devices 
+// (e.g., solar panel, fridge, humidifier) via relays based on calculated conditions. This function not only reads and processes sensor data but also incorporates logic to 
+// communicate with an external server (ThingSpeak) for data logging, provided the WiFi connection is established. 
+unsigned long INS_lastUpdateTime = 0;   // To track the last update time for 10-second intervals
+const long INS_updateInterval = 15000;  // 2 seconds in milliseconds
+float INS_sumInner_T = 0, INS_sumInner_H = 0, INS_sumOuter_T = 0, INS_sumOuter_H = 0;
+float INS_sumSolar_V = 0, INS_sumBattery_V = 0, INS_Battery_Percent, INS_sumFridge_V = 0;
+float INS_sumSolar_I = 0, INS_sumBattery_I = 0, INS_sumFridge_I = 0;
+float INS_solar_P = 0, INS_Battery_P = 0, INS_Fridge_P = 0, INS_Battery_In_out = 0;
+float INS_sumLightIntensity = 0;
+int INS_readingCount = 0;
+float insInner_T;
+float insInner_H;
+float insOuter_T;
+float insOuter_H;
+void instantReadings() {
+
+  unsigned long currentTime = millis();
+
+  float Temp1 = dht1.readTemperature();
+  float Humi1 = dht1.readHumidity();
+  float Temp2 = dht2.readTemperature();
+  float Humi2 = dht2.readHumidity();
+  float solarVoltage = readVoltage(36, R1_S, R2_S);
+  float batteryVoltage = readVoltage(35, R1_B, R2_B);
+  float fridgeVoltage = readVoltage(34, R1_F, R2_F);
+  float solarCurrent = readCurrent(Solar_Curr);
+  float batteryCurrent = readCurrent(Battery_Curr);
+  float fridgeCurrent = readCurrent(Fridge_Curr);
+  float lightIntensity = lightMeter.readLightLevel();
+
+  if (select_button == 0) {
+    scrolling(Temp1, Humi1, Temp2, Humi2, solarVoltage, batteryVoltage, fridgeVoltage, solarCurrent, batteryCurrent, fridgeCurrent, lightIntensity);
+  }
+
+  if (currentTime - INS_lastUpdateTime < INS_updateInterval) {
+    // Replace invalid readings (NaN: if the DHT is broken or not connected) with previous averages to avoid distortion
+    // Accumulate sensor readings
+    if (isnan(Temp1)) {
+      Temp1 = insInner_T;
+    }
+    INS_sumInner_T += Temp1;
+
+    if (isnan(Humi1)) {
+      Humi1 = insInner_H;
+    }
+    INS_sumInner_H += Humi1;
+
+    if (isnan(Temp2)) {
+      Temp2 = insOuter_T;
+    }
+    INS_sumOuter_T += Temp2;
+
+    if (isnan(Humi2)) {
+      Humi2 = insOuter_H;
+    }
+    INS_sumOuter_H += Humi2;
+
+    INS_sumSolar_V += solarVoltage;
+    INS_sumBattery_V += batteryVoltage;
+    INS_sumFridge_V += fridgeVoltage;
+    INS_sumSolar_I += solarCurrent;
+    INS_sumBattery_I += batteryCurrent;
+    INS_sumFridge_I += fridgeCurrent;
+    INS_sumLightIntensity += lightIntensity;
+    INS_readingCount++;
+  } else if (INS_readingCount > 0) {
+    // Calculate averages
+    insInner_T = INS_sumInner_T / INS_readingCount;
+    insInner_H = INS_sumInner_H / INS_readingCount;
+    insOuter_T = INS_sumOuter_T / INS_readingCount;
+    insOuter_H = INS_sumOuter_H / INS_readingCount;
+    float insSolar_V = INS_sumSolar_V / INS_readingCount;
+    float insBattery_V = INS_sumBattery_V / INS_readingCount;
+    float insFridge_V = INS_sumFridge_V / INS_readingCount;
+    float insSolar_I = INS_sumSolar_I / INS_readingCount;
+    float insBattery_I = INS_sumBattery_I / INS_readingCount;
+    float insFridge_I = INS_sumFridge_I / INS_readingCount;
+    float insLightIntensity = INS_sumLightIntensity / INS_readingCount;
+    
+    // Stary Currents
+    if (insSolar_I >= -1 && insSolar_I <= 1){
+      insSolar_I = 0;
+    }
+    if (insBattery_I >= -1 && insBattery_I <= 1){
+      insBattery_I = 0;
+    }
+
+    Serial.print("Inner_T: ");
+    Serial.println(insInner_T);
+    Serial.print("Inner_H: ");
+    Serial.println(insInner_H);
+    Serial.print("Outer_T: ");
+    Serial.println(insOuter_T);
+    Serial.print("Outer_H: ");
+    Serial.println(insOuter_H);
+    Serial.print("Solar_V: ");
+    Serial.println(insSolar_V);
+    Serial.print("Battery_V: ");
+    Serial.println(insBattery_V);
+    Serial.print("Fridge_V: ");
+    Serial.println(insFridge_V);
+    Serial.print("Solar_I: ");
+    Serial.println(insSolar_I);
+    Serial.print("Battery_I: ");
+    Serial.println(insBattery_I);
+    Serial.print("Fridge_I: ");
+    Serial.println(insFridge_I);
+
+    if (WiFi.status() == WL_CONNECTED) {
+      handleThingSpeakCommunication();
+    }
+    // Logic for Relay Operations
+    if (insBattery_V >= solar_trigger) {
+      digitalWrite(RELAY_PIN_1, LOW);
+    } else if (insBattery_V < solar_trigger - 4) {
+      digitalWrite(RELAY_PIN_1, HIGH);
+    }
+
+    if (insInner_T <= set_temp_val) {
+      digitalWrite(RELAY_PIN_2, LOW);
+    } else if (insInner_T > (set_temp_val + 8) ) {
+      digitalWrite(RELAY_PIN_2, HIGH);
+    }
+
+    if (insInner_H <= set_humi_val) {
+      digitalWrite(RELAY_PIN_3, LOW);  // ON
+    } else if (insInner_H >= (set_humi_val + 10)) {
+      digitalWrite(RELAY_PIN_3, HIGH);  // off
+    }
+
+    // Reset accumulators and count for the next cycle
+    INS_sumInner_T = 0;
+    INS_sumInner_H = 0;
+    INS_sumOuter_T = 0;
+    INS_sumOuter_H = 0;
+    INS_sumSolar_V = 0;
+    INS_sumBattery_V = 0;
+    INS_sumFridge_V = 0;
+    INS_sumSolar_I = 0;
+    INS_sumBattery_I = 0;
+    INS_sumFridge_I = 0;
+    INS_sumLightIntensity = 0;
+    INS_readingCount = 0;
+    INS_lastUpdateTime = currentTime;  // Update the last update time to the current time
+  }
+}
+
+
+
+// The averageReadings function is crafted for an IoT-based monitoring system, performing periodic collection and averaging of 
+// environmental data and other sensor readings over a specified interval—here, set to 10 minutes (600,000 milliseconds). 
+// This method facilitates the efficient processing of data for applications requiring smoothed or aggregated information over time.
+
+unsigned long AVG_lastUpdateTime = 0;          // To track the last update time
+const long AVG_updateInterval = 300000 * 2;  // 5 minutes in milliseconds
+float AVG_sumInner_T = 0, AVG_sumInner_H = 0, AVG_sumOuter_T = 0, AVG_sumOuter_H = 0;
+float AVG_sumSolar_V = 0, AVG_sumBattery_V = 0, AVG_Battery_Percent, AVG_sumFridge_V = 0;
+float AVG_sumSolar_I = 0, AVG_sumBattery_I = 0, AVG_sumFridge_I = 0;
+float AVG_solar_P = 0, AVG_Battery_P = 0, AVG_Fridge_P = 0, AVG_Battery_In_out = 0;
+float AVG_sumLightIntensity = 0;
+int AVG_readingCount = 0;
+float avgInner_T;
+float avgInner_H;
+float avgOuter_T;
+float avgOuter_H;
+void averageReadings() {
+  unsigned long currentTime = millis();
+
+  // Check if 5 minutes have passed since the last update
+  if (currentTime - AVG_lastUpdateTime < AVG_updateInterval) {
+    // Still within the 5-minute window; accumulate readings
+
+    // Example sensor readings (replace these with actual sensor readings)
+    float Temp1 = dht1.readTemperature();
+    float Humi1 = dht1.readHumidity();
+    float Temp2 = dht2.readTemperature();
+    float Humi2 = dht2.readHumidity();
+
+    float solarVoltage = readVoltage(36, R1_S, R2_S);
+    float batteryVoltage = readVoltage(35, R1_B, R2_B);
+    float fridgeVoltage = readVoltage(34, R1_F, R2_F);
+
+    float solarCurrent = readCurrent(Solar_Curr);
+    float batteryCurrent = readCurrent(Battery_Curr);
+    float fridgeCurrent = readCurrent(Fridge_Curr);
+
+    float lightIntensity = lightMeter.readLightLevel();
+
+    // Accumulate readings
+
+    if (isnan(Temp1)) {
+      Temp1 = avgInner_T;
+    }
+    AVG_sumInner_T += Temp1;
+
+    if (isnan(Humi1)) {
+      Humi1 = avgInner_H;
+    }
+    AVG_sumInner_H += Humi1;
+
+    if (isnan(Temp2)) {
+      Temp2 = avgOuter_T;
+    }
+    AVG_sumOuter_T += Temp2;
+
+    if (isnan(Humi2)) {
+      Humi2 = avgOuter_H;
+    }
+    AVG_sumOuter_H += Humi2;
+
+    AVG_sumSolar_V += solarVoltage;
+    AVG_sumBattery_V += batteryVoltage;
+    AVG_sumFridge_V += fridgeVoltage;
+    AVG_sumSolar_I += solarCurrent;
+    AVG_sumBattery_I += batteryCurrent;
+    AVG_sumFridge_I += fridgeCurrent;
+    AVG_sumLightIntensity += lightIntensity;
+    AVG_readingCount++;
+
+
+  } else if (AVG_readingCount > 0) {
+    // 5 minutes have passed and there are readings to average
+
+    // Calculate averages
+    avgInner_T = AVG_sumInner_T / AVG_readingCount;
+    avgInner_H = AVG_sumInner_H / AVG_readingCount;
+    avgOuter_T = AVG_sumOuter_T / AVG_readingCount;
+    avgOuter_H = AVG_sumOuter_H / AVG_readingCount;
+    float avgSolar_V = AVG_sumSolar_V / AVG_readingCount;
+    float avgBattery_V = AVG_sumBattery_V / AVG_readingCount;
+    float avgFridge_V = AVG_sumFridge_V / AVG_readingCount;
+    float avgSolar_I = AVG_sumSolar_I / AVG_readingCount;
+    float avgBattery_I = AVG_sumBattery_I / AVG_readingCount;
+    float avgFridge_I = AVG_sumFridge_I / AVG_readingCount;
+    // Stary Currents
+    if (avgSolar_I >= -1 && avgSolar_I <= 1){
+      avgSolar_I = 0;
+    }
+    if (avgBattery_I >= -1 && avgBattery_I <= 1){
+      avgBattery_I = 0;
+    }
+    float avgLightIntensity = AVG_sumLightIntensity / AVG_readingCount;
+    float doorOpenDurationSeconds = doorOpenDuration / 1000.0;
+
+    // Calculate power and battery percentage
+    AVG_solar_P = avgSolar_V * avgSolar_I;
+    AVG_Battery_P = avgBattery_V * avgBattery_I;
+    AVG_Fridge_P = avgFridge_V * avgFridge_I;
+    AVG_Battery_In_out = abs(AVG_solar_P) - abs(AVG_Fridge_P);  // Assuming solar powers battery and fridge consumes from battery
+    AVG_Battery_Percent = (avgBattery_V / 29) * 100;            // Assuming 29V is 100% charged
+    // Log or use the averages as needed...
+    String current_time = time();
+    String current_date = date();
+
+    bool isConnected = wifi_connection();
+    Serial.println(isConnected);
+
+    if (isConnected == 1) {
+      // Check SD Card and Send its data to cloud
+      SDtoCloud();
+      toCloud(current_date, current_time, avgInner_T, avgInner_H, avgOuter_T, avgOuter_H, avgSolar_V, avgSolar_I, avgBattery_V, AVG_Battery_Percent, avgBattery_I, avgFridge_V, avgFridge_I, AVG_solar_P, AVG_Battery_P, AVG_Fridge_P, AVG_Battery_In_out, avgLightIntensity, doorOpenDurationSeconds);
+    } else {
+      toSDcard(current_date, current_time, avgInner_T, avgInner_H, avgOuter_T, avgOuter_H, avgSolar_V, avgSolar_I, avgBattery_V, AVG_Battery_Percent, avgBattery_I, avgFridge_V, avgFridge_I, AVG_solar_P, AVG_Battery_P, AVG_Fridge_P, AVG_Battery_In_out, avgLightIntensity, doorOpenDurationSeconds);
+    }
+
+    // Reset accumulators and count for the next cycle
+    AVG_sumInner_T = 0;
+    AVG_sumInner_H = 0;
+    AVG_sumOuter_T = 0;
+    AVG_sumOuter_H = 0;
+    AVG_sumSolar_V = 0;
+    AVG_sumBattery_V = 0;
+    AVG_sumFridge_V = 0;
+    AVG_sumSolar_I = 0;
+    AVG_sumBattery_I = 0;
+    AVG_sumFridge_I = 0;
+    AVG_sumLightIntensity = 0;
+    AVG_readingCount = 0;
+    doorOpenDuration = 0;
+    AVG_lastUpdateTime = currentTime;  // Update the last update time to the current time
+  }
+}
+
+// The function works by first getting the current time from the RTC and then building a string (timeStr) that represents this time. 
+String time() {
+  DateTime now = rtc.now();
+  String timeStr = "";
+  // String date_str = rtc.getDateStr();
+
+  if (now.hour() < 10) timeStr += "0";  // Add leading zero for hours
+  timeStr += now.hour();
+  timeStr += ":";
+
+  if (now.minute() < 10) timeStr += "0";  // Add leading zero for minutes
+  timeStr += now.minute();
+
+  return timeStr;
+}
+
+// The date function formats the current date as a string, ensuring that days and months are always represented with two digits by adding a leading zero when necessary.
+String date() {
+
+  DateTime now = rtc.now();
+  String dateStr = "";
+
+  if (now.day() < 10) dateStr += "0";  // Add leading zero for day
+  dateStr += now.day();
+  dateStr += "-";
+  if (now.month() < 10) dateStr += "0";  // Add leading zero for month
+  dateStr += now.month();
+  dateStr += "-";
+  dateStr += now.year();
+
+  return dateStr;
+}
+
+
+
+// The toCloud function is designed to upload various environmental and device data to a cloud service via an HTTP GET request. This is typically used in IoT projects for remote monitoring and data analysis. 
+// The data includes temperature, humidity, voltage, current, power measurements, battery status, light intensity, and door open duration, among others.
+void toCloud(String date, String time, float tin, float hin, float tout, float hout, float sv, float si, float bv, float bper, float bi, float fv, float fi, float sp, float bp, float fp, float BIOS, float li, float Door) {
+  lcd.setCursor(0, 2);
+  lcd.print("                    ");
+  lcd.setCursor(0, 3);
+  lcd.print("                    ");
+  lcd.setCursor(0, 2);
+  lcd.print("UPLOADING TO CLOUD");
+
+  if (!client.connect(host, httpsPort)) {
+    Serial.println("connection failed");
+    return;
+  }
+
+  // Include all parameters in the URL
+  String url = "/macros/s/" + GAS_ID + "/exec?"
+               + "date=" + date
+               + "&time=" + time
+               + "&in_temp=" + String(tin)
+               + "&in_humi=" + String(hin)
+               + "&out_temp=" + String(tout)
+               + "&out_humi=" + String(hout)
+               + "&solar_voltage=" + String(sv)
+               + "&solar_current=" + String(si)
+               + "&battery_voltage=" + String(bv)
+               + "&battery_percentage=" + String(bper)
+               + "&battery_current=" + String(bi)
+               + "&fridge_voltage=" + String(fv)
+               + "&fridge_current=" + String(fi)
+               + "&solar_power=" + String(sp)
+               + "&battery_power=" + String(bp)
+               + "&fridge_power=" + String(fp)
+               + "&battery_io_status=" + String(BIOS)
+               + "&light_intensity=" + String(li)
+               + "&door_open_duration=" + String(Door);
+
+  client.print(String("GET ") + url + " HTTP/1.1\r\n"
+               + "Host: " + host + "\r\n"
+               + "User-Agent: ESP32Client\r\n"
+               + "Connection: close\r\n\r\n");
+
+  while (client.connected()) {
+    String line = client.readStringUntil('\n');
+    if (line == "\r") {
+      break;
+    }
+  }
+  String line = client.readStringUntil('\n');
+  Serial.println(line);
+  client.stop();
+  Serial.println("closing connection");
+}
+
+
+
+// The toSDcard function writes a string of sensor data and other measurements to a file on an SD card, ideal for logging data in 
+// situations where an IoT device might not have a constant internet connection or when you want to preserve data locally for later analysis.
+void toSDcard(String date, String time, float tin, float hin, float tout, float hout, float sv, float si, float bv, float bper, float bi, float fv, float fi, float sp, float bp, float fp, float BIOS, float li, float Door) {
+  lcd.setCursor(0, 2);
+  lcd.print("                    ");
+  lcd.setCursor(0, 3);
+  lcd.print("                    ");
+  lcd.setCursor(0, 2);
+  lcd.print("UPLOADING SD CARD");
+  String dataMessage = date + "," + time + "," + String(tin) + "," + String(hin) + "," + String(tout) + "," + String(hout) + "," + String(sv) + "," + String(si) + "," + String(bv) + "," + String(bper) + "," + String(bi) + "," + String(fv) + "," + String(fi) + "," + String(sp) + "," + String(bp) + "," + String(fp) + "," + String(BIOS) + "," + String(li) + "," + String(Door) + "\r\n";
+
+
+  if (!SD.begin(SD_CS)) {
+    lcd.setCursor(0, 3);
+    lcd.print("Mount Failed ...");
+    Serial.println("SD Card Mount Failed");
+    return;  // Exit if the SD card cannot be initialized
+  }
+
+  File file = SD.open("/data.csv", FILE_APPEND);
+  if (!file) {
+    lcd.setCursor(0, 3);
+    lcd.print("Fail to open file");
+    Serial.println("Failed to open file for appending");
+    return;  // Exit if the file cannot be opened
+  }
+
+  if (file.print(dataMessage)) {
+    lcd.setCursor(0, 3);
+    lcd.print("Saved Successful");
+    Serial.println("Message appended");
+  } else {
+    lcd.setCursor(0, 3);
+    lcd.print("Saving Failed");
+    Serial.println("Append failed");
+  }
+  file.close();  // Close the file after appending the message
+}
+
+
+// The wifi_connection function aims to establish a Wi-Fi connection using the provided SSID and password. 
+// It attempts to connect to the Wi-Fi network a maximum of three times, with a delay between each attempt.
+bool wifi_connection() {
+  bool isConnected = false;
+  int connection_time = 0;
+
+  while (WiFi.status() != WL_CONNECTED && connection_time < 3) {
+    WiFi.begin(ssid, password);                              // Try to start the WiFi connection
+    delay(1500);                                             // Delay for 1500 milliseconds
+    digitalWrite(ON_Board_LED, !digitalRead(ON_Board_LED));  // Toggle LED to indicate trying to connect
+    connection_time += 1;                                    // Increment connection time by 50 ms
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    digitalWrite(ON_Board_LED, HIGH);  // Turn on LED to indicate successful connection
+    // Serial.println("WiFi connected via void loop");
+    client.setInsecure();  // Assuming 'client' is defined elsewhere
+    isConnected = true;    // Set flag to indicate connection
+  } else {
+    digitalWrite(ON_Board_LED, LOW);  // Turn off LED to indicate failed connection
+    isConnected = false;
+  }
+  return isConnected;
+}
+
+
+
+// The SDtoCloud function reads data from a CSV file stored on an SD card and uploads each row of data to a cloud server using HTTP GET requests.
+//  This process is useful for batch uploading logged data that was stored locally when an IoT device was offline or when real-time upload was not feasible.
+void SDtoCloud() {
+  File file = SD.open("/data.csv");
+  if (!file) {
+    Serial.println("Failed to open file");
+    return;
+  }
+
+  bool isFirstLine = true;
+  bool isAnyline = false;
+  while (file.available()) {
+    String line = file.readStringUntil('\n');
+
+    // Skip the first line (column titles)
+    if (isFirstLine) {
+      isFirstLine = false;
+      continue;
+    }
+    // Parse the CSV line into individual values
+    int lastIndex = 0, index;
+    String params[19];  // Update the size based on the new number of parameters
+    int i = 0;
+
+    while ((index = line.indexOf(',', lastIndex)) != -1) {
+      params[i++] = line.substring(lastIndex, index);
+      lastIndex = index + 1;
+    }
+    params[i] = line.substring(lastIndex);  // Last value
+
+    // Update parameter names and ensure all new fields are included
+    String url = "/macros/s/" + GAS_ID + "/exec?"
+                 + "date=" + params[0]
+                 + "&time=" + params[1]
+                 + "&in_temp=" + params[2]
+                 + "&in_humi=" + params[3]
+                 + "&out_temp=" + params[4]
+                 + "&out_humi=" + params[5]
+                 + "&solar_voltage=" + params[6]
+                 + "&solar_current=" + params[7]
+                 + "&battery_voltage=" + params[8]
+                 + "&battery_percentage=" + params[9]
+                 + "&battery_current=" + params[10]
+                 + "&fridge_voltage=" + params[11]
+                 + "&fridge_current=" + params[12]
+                 + "&solar_power=" + params[13]
+                 + "&battery_power=" + params[14]
+                 + "&fridge_power=" + params[15]
+                 + "&battery_io_status=" + params[16]
+                 + "&light_intensity=" + params[17]
+                 + "&door_open_duration=" + params[18];
+
+    // Send the data to Google Cloud
+    if (!client.connect(host, httpsPort)) {
+      Serial.println("Connection failed");
+      continue;
+    }
+    client.print(String("GET ") + url + " HTTP/1.1\r\n" + "Host: " + host + "\r\n" + "User-Agent: ESP32Client\r\n" + "Connection: close\r\n\r\n");
+
+    // Wait for the response and then close the connection
+    while (client.connected()) {
+      String line = client.readStringUntil('\n');
+      if (line == "\r") {
+        break;
+      }
+    }
+    line = client.readStringUntil('\n');
+    Serial.println(line);
+    client.stop();
+    Serial.println("Closing connection");
+    isAnyline = true;
+
+
+    // Delay for 1.5 seconds after each upload to avoid overwhelming the server
+    delay(1500);
+  }
+  file.close();
+  if (isAnyline) {
+    resetCSVFile();
+    Serial.println("CSV file reset after data upload.");
+  } else {
+    Serial.println("No data rows to upload. CSV file not reset.");
+  }
+}
+
+
+
+
+// The resetCSVFile function effectively clears the existing data in "/data.csv" on the SD card and re-initializes it with just the header row. 
+// This is a crucial operation after successfully uploading the stored data to the cloud, ensuring that you 
+// don't re-upload the same data and keep your local storage from overflowing with redundant entries
+void resetCSVFile() {
+  // Re-create the .csv file with only the first row
+  SD.remove("/data.csv");
+  writeFile(SD, "/data.csv", "Date,	Time,	In_temp,	In_Humi,	Out_temp,	Out_Humi,	solar_voltage,	solar_current,	battery_voltage,	Battery_Percentage,	battery_current,	fridge_voltage,	fridge_current,	solar_power,	battery_power,	fridge_power,	Battery_IO_Status,	Light_Intensity,	door_open_duration\r\n");
+}
+
+
+// The writeFile function is designed to write data to a file on a filesystem, 
+// such as an SD card or the internal storage of a microcontroller like the ESP32 or ESP8266. 
+// This function is particularly useful in IoT applications.
+void writeFile(fs::FS &fs, const char *path, const char *message) {
+  Serial.printf("Writing file: %s\n", path);
+  File file = fs.open(path, FILE_WRITE);
+  if (!file) {
+    Serial.println("Failed to open file for writing");
+    return;
+  }
+  if (file.print(message)) {
+    Serial.println("File written");
+  } else {
+    Serial.println("Write failed");
+  }
+  file.close();
+}
+
+
+// The appendFile function is designed for adding data to the end of a file within a filesystem,
+//  making it an essential tool for tasks like logging data over time, where new information needs to be preserved 
+// sequentially without overwriting existing content.
+
+void appendFile(fs::FS &fs, const char *path, const char *message) {
+  Serial.printf("Appending to file: %s\n", path);
+  File file = fs.open(path, FILE_APPEND);
+  if (!file) {
+    Serial.println("Failed to open file for appending");
+    return;
+  }
+  if (file.print(message)) {
+    Serial.println("Message appended");
+  } else {
+    Serial.println("Append failed");
+  }
+  file.close();
+}
+
+// The button_check function is designed to read the state of a digital input (presumably associated with a rotary encoder's clock pin, given the context) 
+// and then proceed with a selection process based on that state. After executing the selection logic, it updates a variable to store the current state of the clock pin for future reference.
+void button_check() {
+  CLK_state = digitalRead(CLK_PIN);
+  selection();
+  prev_CLK_state = CLK_state;
+}
+
+
+// The loop function you've outlined is the core of an embedded system or IoT application's main execution loop, 
+// typically found in Arduino sketches and similar environments. It orchestrates various tasks like input handling, 
+// sensor reading, data processing, and state updating in a continuous cycle.
+void loop() {
+  button.loop();
+  scroll.loop();
+  button_check();
+  instantReadings();
+  averageReadings();
+  updateDoorState();
+}
+
+void handleThingSpeakCommunication() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (encoder_Update) {
+      writeToThingSpeak(set_humi_val, set_temp_val);
+      encoder_Update = false;  // Reset the flag after updating
+      preferences.putBool("encoder_update", encoder_Update);
+    } else {
+      readFromThingSpeak();
+    }
+  } else {
+    Serial.println("WiFi not connected.");
+  }
+}
+
+
+
+// These functions, writeToThingSpeak and readFromThingSpeak, demonstrate how to interact with the ThingSpeak IoT platform using HTTP requests
+//  to send and receive data. ThingSpeak allows users to update and retrieve data from channels using HTTP GET requests,
+//  making it suitable for IoT applications
+void writeToThingSpeak(float humi, float temp) {
+  HTTPClient http;
+  String url = String("http://") + server + "/update?api_key=" + writeApiKey + "&field1=" + humi + "&field2=" + temp;
+  http.begin(url);
+  int httpResponseCode = http.GET();
+
+  if (httpResponseCode == 200) {
+    Serial.println("Data sent successfully");
+  } else {
+    Serial.print("Error in sending data: ");
+    Serial.println(httpResponseCode);
+  }
+  http.end();
+}
+
+
+void readFromThingSpeak() {
+  HTTPClient http;
+  String url = String("http://") + server + "/channels/2483348/feeds/last.json?api_key=" + readApiKey;
+  http.begin(url);
+  int httpResponseCode = http.GET();
+
+  if (httpResponseCode == 200) {
+    String payload = http.getString();
+
+    StaticJsonDocument<512> doc;  // Adjust size based on your JSON document
+    DeserializationError error = deserializeJson(doc, payload);
+
+    if (error) {
+      Serial.print(F("deserializeJson() failed: "));
+      Serial.println(error.f_str());
+      return;
+    }
+
+    // Extract the values. Replace "field1" and "field2" with your actual ThingSpeak field names
+    int humi = doc["field1"].as<int>();
+    int temp = doc["field2"].as<int>();
+
+    // Update your variables
+    set_humi_val = humi;
+    set_temp_val = temp;
+
+    // Save the updated values back to NVM
+    preferences.putInt("humidity", set_humi_val);
+    preferences.putInt("temperature", set_temp_val);
+
+    Serial.println("Read from thingspeak:Data read successfully");
+    // Serial.print("Humidity: ");
+    // Serial.println(set_humi_val);
+    // Serial.print("Temperature: ");
+    // Serial.println(set_temp_val);
+    lcd.setCursor(6, 0);
+    lcd.print("    ");  // Clear previous value
+    lcd.setCursor(6, 0);
+    lcd.print(set_humi_val);
+    lcd.setCursor(16, 0);
+    lcd.print("   ");  // Clear previous value
+    lcd.setCursor(16, 0);
+    lcd.print(set_temp_val);
+
+  } else {
+    Serial.print("Error in reading data: ");
+    Serial.println(httpResponseCode);
+  }
+  http.end();
+}
+// this code was written by Engr.Abdullah abid , Engr.aabid721@gmail.com; +92 300 4174 288
